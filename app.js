@@ -2433,6 +2433,45 @@ function extractMetadata(htmlString) {
         return found;
     };
     const pixRejections = extractPixRejections();
+    // Outro teste foi iniciado com o mesmo alias antes deste terminar: exige reexecução.
+    // O aviso pode aparecer em dois pontos do log: na entrada TEST-RUNNER (com alias e new_test_id)
+    // e na entrada INTERRUPTED do módulo de teste ("Test was interrupted before it could complete...").
+    const aliasConflictRegex = /alias\s+conflict|started\s+another\s+test\s+using\s+the\s+same\s+alias/i;
+    const logItems = extractLogItems(htmlString);
+    const aliasConflictItems = logItems.filter(item => aliasConflictRegex.test(item.message));
+    const pickDetail = (items, key) => {
+        for (const item of items) {
+            const found = item.details.find(d => d.key.toLowerCase() === key);
+            if (found && found.value) return found.value.replace(/^"|"$/g, '');
+            const valueMatch = item.rawHtml.match(new RegExp(`<td[^>]*class=["']more-key["'][^>]*>\\s*${escapeRegex(key)}\\s*<\\/td>[\\s\\S]*?<td[^>]*class=["']more-value["'][^>]*>[\\s\\S]*?<pre[^>]*class=["'][^"']*more-(?:text|json|jwt)[^"']*["'][^>]*>([\\s\\S]*?)<\\/pre>`, 'i'));
+            if (valueMatch) return decodeHtmlEntities(stripHtmlTags(valueMatch[1])).trim().replace(/^"|"$/g, '');
+        }
+        return '';
+    };
+    const hasAliasConflict = aliasConflictItems.length > 0;
+    const aliasConflict = hasAliasConflict ? {
+        alias: pickDetail(aliasConflictItems, 'alias'),
+        newTestId: pickDetail(aliasConflictItems, 'new_test_id'),
+        createdOn: pickDetail(aliasConflictItems, 'createdon'),
+        locations: aliasConflictItems.map(item => ({
+            source: item.source || '',
+            result: item.result || '',
+            logAnchor: item.rawHtml.match(/sid=["']([^"']+)["']/i)?.[1] || ''
+        }))
+    } : null;
+    // Descrição do teste no cabeçalho do log (usada nos testes de DCR, que não têm outros dados a validar).
+    const descriptionMatch = htmlString.match(/<(th|td)[^>]*>\s*(?:Test\s+)?Description\s*:?\s*<\/\1>\s*<td[^>]*>([\s\S]*?)<\/td>/i);
+    const testDescription = descriptionMatch
+        ? decodeHtmlEntities(stripHtmlTags(descriptionMatch[2])).replace(/\s+/g, ' ').trim()
+        : '';
+    // Nos testes de DCR o erro aparece nas entradas TEST-RUNNER do log.
+    const runnerItems = logItems.filter(item => /TEST[-_ ]?RUNNER/i.test(item.source));
+    const runnerFailures = runnerItems.filter(item => isErrorLogItem(item) || aliasConflictItems.includes(item));
+    const runnerErrors = (runnerFailures.length ? runnerFailures.slice(0, 5) : runnerItems.slice(-3)).map(item => ({
+        message: item.message,
+        details: item.details.map(d => `${d.key}: ${truncateText(d.value, 500)}`),
+        logAnchor: item.rawHtml.match(/\sid=["']([^"']+)["']/i)?.[1] || ''
+    }));
     const executionCreatedDate = extractHeaderDate('Created');
     const exportedDate = extractHeaderDate('Exported');
 
@@ -2537,6 +2576,10 @@ function extractMetadata(htmlString) {
         sdTicket: runMetadata.sdTicket,
         fvpResult,
         pixRejections,
+        hasAliasConflict,
+        aliasConflict,
+        testDescription,
+        runnerErrors,
         executionCreatedUtc: executionCreatedDate?.toISOString() || '',
         executionCreatedBrasilia: formatBrasiliaDate(executionCreatedDate),
         exportedBrasilia: formatBrasiliaDate(exportedDate),
@@ -2600,6 +2643,7 @@ function analyzeFvpLogs(htmlString) {
     const metadata = extractMetadata(htmlString); 
     const resultados = [];
     const isInterrupted = /Status:\s*(?:<[^>]+>\s*)*INTERRUPTED/i.test(htmlString) || /Result:\s*(?:<[^>]+>\s*)*INTERRUPTED/i.test(htmlString);
+    metadata.isInterrupted = isInterrupted;
     
     const failureBlockRegex = /<b[^>]*>\s*Failure summary\s*:?\s*<\/b>([\s\S]{0,1500}?)<\/td>/gi;
     let match;
@@ -2802,10 +2846,13 @@ function generateFileBlock(fileName, meta, resultados, evidencias, htmlBlobUrl, 
     const ispbValidation = buildIspbValidation(meta, transmissoraEncontrada, validationIcons);
     if (!ispbValidation.passed) testPassed = false;
     if (fvpPassed) testPassed = true;
+    if (meta.isInterrupted) testPassed = false;
 
     // Trava de mesmo ISPB: invalida o teste mesmo com Result PASSED no FVP.
     const sameIspbGuard = buildSameIspbGuard(fileName, meta, transmissoraEncontrada, validationIcons);
     if (sameIspbGuard.blocked) testPassed = false;
+    // Conflito de alias interrompe o teste: nunca é aprovado.
+    if (meta.hasAliasConflict) testPassed = false;
 
     const borderStatusClass = testPassed ? 'report-passed' : 'report-failed';
     const dataStatus = testPassed ? 'passed' : 'failed';
@@ -2848,6 +2895,54 @@ function generateFileBlock(fileName, meta, resultados, evidencias, htmlBlobUrl, 
                         <span><strong>Detalhe:</strong> ${escapeHtml(r.detail || 'não informado')}</span>
                         ${r.count > 1 ? `<br><span class="validation-note">Ocorre ${r.count} vezes no log; o link abre a primeira.</span>` : ''}
                         ${r.logAnchor ? `<div class="failure-request-origin"><a class="failure-summary-link" href="${htmlBlobUrl}#${encodeURIComponent(r.logAnchor)}" target="_blank">Ir para o RJCT no log</a></div>` : ''}
+                    </li>`).join('')}
+            </ul>
+        </div>` : '';
+
+    const knownValue = value => value && value !== 'Não encontrado' && value !== 'NÃ£o encontrado' ? value : '';
+    const conflict = meta.aliasConflict || {};
+    const conflictAlias = conflict.alias || knownValue(meta.alias);
+    const rerunText = [
+        `Olá! O teste ${knownValue(meta.testName) || fileName}${knownValue(meta.testId) ? ` (Test ID ${meta.testId})` : ''} foi interrompido pelo FVP por conflito de alias: outro teste${conflict.newTestId ? ` (Test ID ${conflict.newTestId})` : ''} foi iniciado com o mesmo alias${conflictAlias ? ` (${conflictAlias})` : ''} antes de este terminar.`,
+        'Por favor, reexecute o teste e conclua todas as etapas antes de iniciar o próximo.',
+        'Confira também se o alias da configuração é único (por exemplo, incluindo o nome da empresa).'
+    ].join('\n');
+    const conflictLocations = (conflict.locations || []).map(loc => {
+        const label = /TEST[-_ ]?RUNNER/i.test(loc.source) ? 'TEST-RUNNER' : `${loc.source || 'módulo de teste'}${loc.result ? ` (${loc.result.toUpperCase()})` : ''}`;
+        return loc.logAnchor
+            ? `<li><a class="failure-summary-link" href="${htmlBlobUrl}#${encodeURIComponent(loc.logAnchor)}" target="_blank">Ir para ${escapeHtml(label)} no log</a></li>`
+            : `<li>${escapeHtml(label)}</li>`;
+    }).join('');
+    const aliasConflictHtml = meta.hasAliasConflict ? `
+        <div class="failure-summary-card alias-conflict-card">
+            <strong>Atenção: conflito de alias. O teste precisa ser reexecutado.</strong>
+            <p>Outro teste foi iniciado com o mesmo alias antes de este terminar.</p>
+            ${conflictAlias ? `<p><strong>Alias em conflito:</strong> <code>${escapeHtml(conflictAlias)}</code></p>` : ''}
+            ${conflict.newTestId ? `<p><strong>Teste que causou o conflito (new_test_id):</strong> <code>${escapeHtml(conflict.newTestId)}</code></p>` : ''}
+            ${conflict.createdOn ? `<p><strong>Interrompido em:</strong> ${escapeHtml(conflict.createdOn)}</p>` : ''}
+            ${conflictLocations ? `<p><strong>Onde aparece no log:</strong></p><ul>${conflictLocations}</ul>` : ''}
+            <p><strong>Sugestão de texto para o QA:</strong><br>${escapeHtml(rerunText).replace(/\n/g, '<br>')}</p>
+            <button type="button" class="btn-view-log btn-sigc-copy" data-copy-text="${escapeHtml(rerunText)}">Copiar texto para o QA</button>
+        </div>` : '';
+
+    const interruptedNoticeHtml = meta.isInterrupted && !meta.hasAliasConflict ? `
+        <div class="failure-summary-card interrupted-test-card">
+            <strong>Teste interrompido: a execução não foi concluída.</strong>
+            <p>O resultado permanece como falha. Reexecute o teste e conclua todas as etapas antes de iniciar outro teste.</p>
+        </div>` : '';
+
+    const isDcrTest = /(^|[^a-z])dcr([^a-z]|$)|dynamic[\s_-]*client/i.test(`${fileName} ${meta.testName || ''}`);
+    const dcrDescriptionHtml = isDcrTest ? `
+        <div class="failure-summary-card dcr-description-card">
+            <strong>Teste de DCR: validar pela descrição e pelo TEST-RUNNER</strong>
+            <p>${escapeHtml(meta.testDescription || 'Descrição não encontrada. Confira no log.')}</p>
+            <p><strong>TEST-RUNNER:</strong>${(meta.runnerErrors || []).length ? '' : ' nenhuma entrada encontrada. Confira no log.'}</p>
+            <ul>
+                ${(meta.runnerErrors || []).map(error => `
+                    <li>
+                        <span>${escapeHtml(error.message || 'Entrada sem mensagem')}</span>
+                        ${error.details.map(detail => `<br><code>${escapeHtml(detail)}</code>`).join('')}
+                        ${error.logAnchor ? `<div class="failure-request-origin"><a class="failure-summary-link" href="${htmlBlobUrl}#${encodeURIComponent(error.logAnchor)}" target="_blank">Ir para o erro no log</a></div>` : ''}
                     </li>`).join('')}
             </ul>
         </div>` : '';
@@ -2904,6 +2999,9 @@ function generateFileBlock(fileName, meta, resultados, evidencias, htmlBlobUrl, 
         ${ispbValidation.html}
         ${resolutionHintHtml}
         ${validacaoHtml}
+        ${aliasConflictHtml}
+        ${interruptedNoticeHtml}
+        ${dcrDescriptionHtml}
         ${pixRejectionHtml}
         ${failureSummaryHtml}
 
