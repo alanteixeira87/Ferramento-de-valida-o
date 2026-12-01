@@ -253,7 +253,7 @@
                             <li><strong>Validação da marca:</strong> o sistema cruza o AS-ID identificado com a base embarcada de AS-IDs e exibe a marca correspondente ao teste.</li>
                             <li><strong>Validação PF/PJ:</strong> o sistema identifica o segmento a partir do alias e do nome do arquivo, classificando o cenário como PF ou PJ.</li>
                             <li><strong>Validação de conteúdo:</strong> o sistema verifica se o log apresenta ou não estruturas como <code>BusinessEntity</code> e <code>BrazilCNPJ</code>, aplicando a regra esperada para cada segmento.</li>
-                            <li><strong>Validação de evidências:</strong> o sistema também inspeciona anexos do pacote, destacando imagens e documentos relevantes para a análise de NOK.</li>
+                            <li><strong>Validação de evidências:</strong> o sistema mostra as imagens anexadas no log (com legenda, horário e link) e os arquivos soltos no ZIP, avisando quando o log não tem imagem ou tem imagem repetida. Imagens sem legenda identificável precisam de conferência visual. Esses avisos não alteram o resultado do teste.</li>
                         </ul>
                     </div>
 

@@ -644,6 +644,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .checklist-box li.checklist-ok { color: var(--sucesso-texto); }
 .checklist-box li.checklist-missing { color: var(--texto-3); }
 .checklist-box li.checklist-missing .icon { color: var(--falha-texto); }
+.checklist-box li.checklist-review { color: var(--texto-2); }
+.evidence-warning { display: flex; align-items: center; gap: 6px; margin-top: 12px; font-size: var(--fs-sm); color: var(--falha-texto); }
+.evidence-group-title { margin: 12px 0 8px; font-size: var(--fs-sm); font-weight: 600; }
 
 .evidence-gallery { display: flex; gap: 12px; flex-wrap: wrap; }
 .evidence-item { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 90px; cursor: pointer; }

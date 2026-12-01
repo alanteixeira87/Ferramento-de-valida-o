@@ -1841,7 +1841,7 @@ async function processFiles(files) {
             const htmlBlobUrl = URL.createObjectURL(htmlBlob);
 
             const { metadata, resultados } = analyzeFvpLogs(htmlContent);
-            const evidencias = await checkNokEvidences(zip, fileNames);
+            const evidencias = await checkNokEvidences(zip, fileNames, extractLogImages(htmlContent));
             let testPassed = resultados[0].sucesso === true;
 
             const blockResult = generateFileBlock(file.name, metadata, resultados, evidencias, htmlBlobUrl, testPassed);
@@ -2010,7 +2010,28 @@ function formatTimeDifference(milliseconds) {
     return `${prefix}${parts.join(' ')}`;
 }
 
-async function checkNokEvidences(zip, filePaths) {
+// Imagens anexadas dentro do próprio log: entradas "_image-api" com o arquivo embutido em base64.
+function extractLogImages(htmlString) {
+    const images = [];
+    const seen = new Set();
+    for (const item of extractLogItems(htmlString)) {
+        if (item.source !== '_image-api') continue;
+        const url = item.rawHtml.match(/<img[^>]*\ssrc=["'](data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+\/=\s]+)["']/i)?.[1];
+        if (!url) continue;
+        images.push({
+            url,
+            legenda: item.message,
+            horario: item.rawHtml.match(/<td class=["']col-1["']>\s*<span>([^<]*)<\/span>/i)?.[1].trim() || '',
+            logAnchor: item.rawHtml.match(/\sid=["']([^"']+)["']/i)?.[1] || '',
+            nome: item.message || `Imagem ${images.length + 1} (sem legenda)`,
+            repetida: seen.has(url)
+        });
+        seen.add(url);
+    }
+    return images;
+}
+
+async function checkNokEvidences(zip, filePaths, imagensDoLog = []) {
     const imagensExtraidas = [];
     let indicioDeNok = false; 
     
@@ -2050,8 +2071,24 @@ async function checkNokEvidences(zip, filePaths) {
 
     if (imagensRelevantes.length > 0) indicioDeNok = true;
 
+    // Legendas das imagens do log também preenchem o checklist.
+    // Imagem que não se encaixa em nenhum item (sem legenda ou legenda livre) precisa de conferência visual.
+    let imagensNaoIdentificadas = 0;
+    imagensDoLog.forEach(image => {
+        const legenda = normalize(image.legenda);
+        const saldo = /saldo/.test(legenda);
+        const versao = /versao|version/.test(legenda);
+        const erro = /\berro|\berror/.test(legenda);
+        temSaldo = temSaldo || saldo;
+        temVersaoApp = temVersaoApp || versao;
+        temErro = temErro || erro;
+        if (!saldo && !versao && !erro) imagensNaoIdentificadas++;
+    });
+
     return {
-        mostrarPainel: indicioDeNok,
+        mostrarPainel: indicioDeNok || imagensDoLog.length > 0,
+        imagensDoLog,
+        imagensNaoIdentificadas,
         imagens: imagensRelevantes.length > 0 ? imagensRelevantes : imagensExtraidas,
         checklist: { saldo: temSaldo, versaoApp: temVersaoApp, erro: temErro }
     };
@@ -3027,46 +3064,71 @@ function generateFileBlock(fileName, meta, resultados, evidencias, htmlBlobUrl, 
 
     if (!testPassed || evidencias.mostrarPainel) {
         const c = evidencias.checklist;
-        const cssClass = (c.saldo && c.versaoApp && c.erro) ? "ok" : "nok";
-        
-        let galeriaHtml = "";
-        if (evidencias.imagens.length > 0) {
-            const galleryId = 'gal_' + Math.random().toString(36).substr(2, 9);
-            const apenasImagens = evidencias.imagens.filter(img => !img.isPdf);
-            window.evidenceGalleries[galleryId] = apenasImagens;
+        const logImages = evidencias.imagensDoLog;
+        const looseFiles = evidencias.imagens;
+        const needsVisualCheck = evidencias.imagensNaoIdentificadas > 0;
 
-            galeriaHtml = `<div class="evidence-gallery">`;
-            
-            evidencias.imagens.forEach(img => {
-                if (img.isPdf) {
-                    galeriaHtml += `
+        const warnings = [];
+        if (!logImages.length) {
+            warnings.push(looseFiles.length
+                ? `Há ${looseFiles.length} arquivo(s) solto(s) no ZIP, mas nenhuma imagem anexada no log.`
+                : 'Nenhuma imagem anexada no log.');
+        }
+        const repeated = logImages.filter(img => img.repetida).length;
+        if (repeated) warnings.push(`${repeated} imagem(ns) repetida(s) no log.`);
+
+        const checklistItems = [
+            ['Comprovante de Saldo', c.saldo],
+            ['Captura da Versão do App', c.versaoApp],
+            ['Evidência do Erro', c.erro]
+        ];
+        const checklistHtml = checklistItems.map(([label, found]) => {
+            if (found) return `<li class="checklist-ok">${iconSuccess} ${label}</li>`;
+            if (needsVisualCheck) return `<li class="checklist-review">${lucideIcon('camera', 16)} ${label}: conferir visualmente</li>`;
+            return `<li class="checklist-missing">${iconError} ${label}</li>`;
+        }).join('');
+        const missing = !needsVisualCheck && checklistItems.some(([, found]) => !found);
+        const cssClass = warnings.length || missing ? 'nok' : 'ok';
+
+        const galleryId = 'gal_' + Math.random().toString(36).substr(2, 9);
+        const galleryImages = [...logImages, ...looseFiles.filter(img => !img.isPdf)];
+        window.evidenceGalleries[galleryId] = galleryImages;
+
+        const thumbHtml = (img, details = '') => `
+            <div class="evidence-item" onclick="openLightbox('${galleryId}', ${galleryImages.indexOf(img)})">
+                <img src="${img.url}" class="evidence-thumb" alt="${escapeHtml(img.nome)}" title="Clique para ampliar" />
+                <span class="evidence-name">${escapeHtml(img.nome)}</span>
+                ${details}
+            </div>`;
+
+        const logGalleryHtml = logImages.length ? `
+            <p class="evidence-group-title">Anexadas no log (${logImages.length})</p>
+            <div class="evidence-gallery">
+                ${logImages.map(img => thumbHtml(img, `
+                    ${img.horario ? `<span class="evidence-name">${escapeHtml(img.horario)}</span>` : ''}
+                    ${img.repetida ? '<span class="evidence-name">Repetida</span>' : ''}
+                    ${img.logAnchor ? `<a class="failure-summary-link evidence-name" href="${htmlBlobUrl}#${encodeURIComponent(img.logAnchor)}" target="_blank" onclick="event.stopPropagation()">Ver no log</a>` : ''}`)).join('')}
+            </div>` : '';
+
+        const looseGalleryHtml = looseFiles.length ? `
+            <p class="evidence-group-title">Arquivos soltos no ZIP (${looseFiles.length})</p>
+            <div class="evidence-gallery">
+                ${looseFiles.map(img => img.isPdf ? `
                     <div class="evidence-item">
-                        <a href="${img.url}" target="_blank" class="evidence-file" aria-label="Abrir ${img.nome}">
+                        <a href="${img.url}" target="_blank" class="evidence-file" aria-label="Abrir ${escapeHtml(img.nome)}">
                             ${lucideIcon('file-text', 20)}
                         </a>
-                        <span class="evidence-name">${img.nome}</span>
-                    </div>`;
-                } else {
-                    const imgIndex = apenasImagens.findIndex(i => i.url === img.url);
-                    galeriaHtml += `
-                    <div class="evidence-item" onclick="openLightbox('${galleryId}', ${imgIndex})">
-                        <img src="${img.url}" class="evidence-thumb" alt="${img.nome}" title="Clique para ampliar" />
-                        <span class="evidence-name">${img.nome}</span>
-                    </div>`;
-                }
-            });
-            galeriaHtml += `</div>`;
-        }
+                        <span class="evidence-name">${escapeHtml(img.nome)}</span>
+                    </div>` : thumbHtml(img)).join('')}
+            </div>` : '';
 
         html += `
             <div class="checklist-box ${cssClass}">
                 <strong class="checklist-title">${lucideIcon('camera', 18)} Auditoria de Evidências Anexadas:</strong>
-                <ul class="${evidencias.imagens.length > 0 ? 'has-gallery' : ''}">
-                    <li class="${c.saldo ? 'checklist-ok' : 'checklist-missing'}">${c.saldo ? iconSuccess : iconError} Comprovante de Saldo</li>
-                    <li class="${c.versaoApp ? 'checklist-ok' : 'checklist-missing'}">${c.versaoApp ? iconSuccess : iconError} Captura da Versão do App</li>
-                    <li class="${c.erro ? 'checklist-ok' : 'checklist-missing'}">${c.erro ? iconSuccess : iconError} Evidência do Erro</li>
-                </ul>
-                ${galeriaHtml}
+                ${warnings.map(warning => `<p class="evidence-warning">${lucideIcon('triangle-alert', 16)} ${warning}</p>`).join('')}
+                <ul class="${galleryImages.length > 0 ? 'has-gallery' : ''}">${checklistHtml}</ul>
+                ${logGalleryHtml}
+                ${looseGalleryHtml}
             </div>
         `;
     }
